@@ -103,6 +103,7 @@ type startArgs struct {
 	SyncParams       map[string]any          `json:"sync_params,omitempty"        jsonschema:"advanced: raw gyroflow -s sync params (prefer config.sync)"`
 	LUT              string                  `json:"lut,omitempty"                jsonschema:"color LUT applied after stabilizing: a name from list_luts, a path to a .cube (saved to the LUT folder), or none. Omit when the user has not said: the server then asks."`
 	Color            *backend.ColorAdjust    `json:"color,omitempty"              jsonschema:"color adjustments applied after the LUT; only when the user asks for them. Zero or omitted fields change nothing."`
+	LUTAmount        *float64                `json:"lut_amount,omitempty"         jsonschema:"strength of the LUT, 0-1 (default 1 = the LUT as it is; 0.5 = halfway between the original and the LUT)"`
 	Look             string                  `json:"look,omitempty"               jsonschema:"name of a saved color look (list_luts); color fields override it"`
 }
 
@@ -314,6 +315,9 @@ func RegisterTools(s *mcp.Server, e *jobengine.Engine, doc DoctorFunc, idx *lens
 				}
 			}
 			if lutPath, err = resolveLUT(tc.luts, a.LUT, choices.camera); err != nil {
+				return nil, startOut{}, err
+			}
+			if lutPath, err = applyLUTAmount(lutPath, a.LUTAmount); err != nil {
 				return nil, startOut{}, err
 			}
 		}

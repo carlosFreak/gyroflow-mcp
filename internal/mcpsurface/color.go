@@ -33,17 +33,7 @@ func resolveColor(lib *lut.Library, look string, c *backend.ColorAdjust) (*backe
 		out = l
 	}
 	if c != nil {
-		for _, f := range []struct {
-			dst *float64
-			v   float64
-		}{
-			{&out.Exposure, c.Exposure}, {&out.Contrast, c.Contrast}, {&out.Saturation, c.Saturation},
-			{&out.Vibrance, c.Vibrance}, {&out.Warmth, c.Warmth}, {&out.Sharpness, c.Sharpness},
-		} {
-			if f.v != 0 {
-				*f.dst = f.v
-			}
-		}
+		out.Override(*c)
 	}
 	if err := out.Validate(); err != nil {
 		return nil, err
@@ -55,11 +45,12 @@ func resolveColor(lib *lut.Library, look string, c *backend.ColorAdjust) (*backe
 }
 
 type previewArgs struct {
-	Input string               `json:"input"           jsonschema:"source video"`
-	AtS   float64              `json:"at_s,omitempty"  jsonschema:"second of the clip to show (default 5)"`
-	LUT   string               `json:"lut,omitempty"   jsonschema:"LUT to include: a list_luts name or a .cube path; omit or none for no LUT"`
-	Color *backend.ColorAdjust `json:"color,omitempty" jsonschema:"color adjustments to show"`
-	Look  string               `json:"look,omitempty"  jsonschema:"saved look to show; color fields override it"`
+	Input     string               `json:"input"           jsonschema:"source video"`
+	AtS       float64              `json:"at_s,omitempty"  jsonschema:"second of the clip to show (default 5)"`
+	LUT       string               `json:"lut,omitempty"   jsonschema:"LUT to include: a list_luts name or a .cube path; omit or none for no LUT"`
+	Color     *backend.ColorAdjust `json:"color,omitempty" jsonschema:"color adjustments to show"`
+	Look      string               `json:"look,omitempty"  jsonschema:"saved look to show; color fields override it"`
+	LUTAmount *float64             `json:"lut_amount,omitempty" jsonschema:"strength of the LUT, 0-1 (default 1)"`
 }
 
 type previewOut struct {
@@ -91,6 +82,9 @@ func registerColorTools(s *mcp.Server, be backend.Backend, lib *lut.Library) {
 			cube := ""
 			if a.LUT != "" && !strings.EqualFold(a.LUT, lut.None) {
 				if cube, err = lib.Resolve(a.LUT); err != nil {
+					return nil, previewOut{}, err
+				}
+				if cube, err = applyLUTAmount(cube, a.LUTAmount); err != nil {
 					return nil, previewOut{}, err
 				}
 			}
@@ -127,4 +121,19 @@ func registerColorTools(s *mcp.Server, be backend.Backend, lib *lut.Library) {
 		}
 		return nil, saveLookOut{Saved: strings.TrimSpace(a.Name)}, nil
 	})
+}
+
+// applyLUTAmount weakens the resolved .cube by amount (nil = full strength).
+// Amount 0 drops the LUT.
+func applyLUTAmount(cube string, amount *float64) (string, error) {
+	if cube == "" || amount == nil {
+		return cube, nil
+	}
+	if *amount < 0 || *amount > 1 {
+		return "", fmt.Errorf("lut_amount must be 0-1, got %g", *amount)
+	}
+	if *amount == 0 {
+		return "", nil
+	}
+	return lut.Blend(cube, *amount)
 }

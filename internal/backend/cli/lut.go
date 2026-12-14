@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"math"
 	"os"
 	"os/exec"
@@ -236,57 +239,199 @@ func removeAll(paths []string) {
 	}
 }
 
-// gradeFilter is the ffmpeg -vf chain for a LUT and color adjustments. A
-// non-empty cube is copied into dir first: ffmpeg's filter syntax reserves
-// ':' '\” and '\\', and a plain name keeps the user's file name out of it.
-func gradeFilter(ctx context.Context, dir, cube string, c *backend.ColorAdjust) (string, error) {
-	var chain []string
+// gradeGraph is the ffmpeg filter graph for a LUT and color adjustments.
+// pre runs before the LUT (denoise), main is the LUT and the RGB color
+// operations, post runs last (sharpening). mask, when set, is a vignette
+// image read as input 1 and multiplied in between main and post.
+type gradeGraph struct {
+	pre, main, post []string
+	mask            string
+}
+
+// segment is the filter_complex text taking label in to label out.
+func (g gradeGraph) segment(in, out string) string {
+	first := append(append([]string{}, g.pre...), g.main...)
+	if g.mask == "" {
+		chain := append(first, g.post...)
+		if len(chain) == 0 {
+			chain = []string{"null"}
+		}
+		return in + strings.Join(chain, ",") + out
+	}
+	var b strings.Builder
+	b.WriteString(in + strings.Join(append(first, "format=gbrp16le", "split"), ",") + "[gv][gr];")
+	b.WriteString("[1:v]format=gbrp16le[gm];[gm][gr]scale=w=rw:h=rh:flags=bicubic,format=gbrp16le[gm2];")
+	b.WriteString("[gv][gm2]blend=all_mode=multiply:shortest=1")
+	if len(g.post) > 0 {
+		b.WriteString("," + strings.Join(g.post, ","))
+	}
+	b.WriteString(out)
+	return b.String()
+}
+
+// inputArgs are the extra ffmpeg input arguments the graph needs.
+func (g gradeGraph) inputArgs() []string {
+	if g.mask == "" {
+		return nil
+	}
+	return []string{"-loop", "1", "-i", g.mask}
+}
+
+// buildGrade builds the graph for a LUT and color adjustments. A non-empty
+// cube is copied into dir first: ffmpeg's filter syntax reserves ':' '\” and
+// '\\', and a plain name keeps the user's file name out of it. The vignette
+// mask is written into dir too.
+func buildGrade(ctx context.Context, dir, cube string, c *backend.ColorAdjust) (gradeGraph, error) {
+	var g gradeGraph
+	if !c.IsZero() && c.Denoise != 0 {
+		a, bt := 0.04*c.Denoise, 0.08*c.Denoise
+		g.pre = append(g.pre, "format=yuv420p10le",
+			fmt.Sprintf("atadenoise=0a=%[1]s:0b=%[2]s:1a=%[1]s:1b=%[2]s:2a=%[1]s:2b=%[2]s:s=9", ff(a), ff(bt)))
+	}
 	if cube != "" {
 		safe := filepath.Join(dir, "lut.cube")
 		if err := copyFile(ctx, cube, safe); err != nil {
-			return "", err
+			return g, err
 		}
-		chain = append(chain, "lut3d=file='"+safe+"'")
+		g.main = append(g.main, "lut3d=file='"+safe+"'")
 	}
-	return strings.Join(append(chain, colorFilters(c)...), ","), nil
+	g.main = append(g.main, colorFilters(c)...)
+	if !c.IsZero() && c.Vignette != 0 {
+		g.mask = filepath.Join(dir, "vignette.png")
+		if err := writeVignetteMask(g.mask, c.Vignette); err != nil {
+			return g, err
+		}
+	}
+	if !c.IsZero() && c.Sharpness != 0 {
+		g.post = append(g.post, "format=yuv420p10le", "unsharp=5:5:"+ff(1.5*c.Sharpness))
+	}
+	return g, nil
 }
 
-// colorFilters turns c into ffmpeg filters that keep high precision: ffmpeg's
-// eq filter would drop to 8 bits and band skies. Everything runs in 16-bit RGB
-// (exposure and saturation as one color matrix), then sharpening on 10-bit
-// YUV. 16-bit is about a third faster than float and loses nothing visible.
+func ff(v float64) string { return strconv.FormatFloat(v, 'f', 4, 64) }
+
+// colorFilters turns the RGB part of c into ffmpeg filters that keep high
+// precision: ffmpeg's eq filter would drop to 8 bits and band skies.
+// Everything runs in 16-bit RGB: warmth, then one color matrix (exposure,
+// tint, saturation), the color wheels as a per-channel table, the tone curve
+// and vibrance. 16-bit is about a third faster than float and loses nothing
+// visible. Denoise, vignette and sharpening are added by buildGrade.
 func colorFilters(c *backend.ColorAdjust) []string {
 	if c.IsZero() {
 		return nil
 	}
-	f := func(v float64) string { return strconv.FormatFloat(v, 'f', 4, 64) }
 	var out []string
-	if c.Exposure != 0 || c.Warmth != 0 || c.Saturation != 0 || c.Contrast != 0 || c.Vibrance != 0 {
+	if c.Exposure != 0 || c.Warmth != 0 || c.Saturation != 0 || c.Tint != 0 || c.HasWheels() || c.HasCurve() || c.Vibrance != 0 {
 		out = append(out, "format=gbrp16le")
 	}
 	if c.Warmth != 0 {
 		// 6500 K is neutral; lower is warmer. pl=1 keeps the brightness.
-		out = append(out, "colortemperature=temperature="+f(6500-2500*c.Warmth)+":pl=1")
+		out = append(out, "colortemperature=temperature="+ff(6500-2500*c.Warmth)+":pl=1")
 	}
-	if c.Exposure != 0 || c.Saturation != 0 {
-		// gain is the exposure in stops; Rec.709 luma weights keep the
-		// brightness while scaling the color.
-		g, s := math.Pow(2, c.Exposure), 1+c.Saturation
-		lr, lg, lb := 0.2126*(1-s), 0.7152*(1-s), 0.0722*(1-s)
+	if c.Exposure != 0 || c.Saturation != 0 || c.Tint != 0 {
+		m := ColorMatrix(c)
 		out = append(out, fmt.Sprintf("colorchannelmixer=rr=%s:rg=%s:rb=%s:gr=%s:gg=%s:gb=%s:br=%s:bg=%s:bb=%s",
-			f(g*(lr+s)), f(g*lg), f(g*lb), f(g*lr), f(g*(lg+s)), f(g*lb), f(g*lr), f(g*lg), f(g*(lb+s))))
+			ff(m[0][0]), ff(m[0][1]), ff(m[0][2]), ff(m[1][0]), ff(m[1][1]), ff(m[1][2]), ff(m[2][0]), ff(m[2][1]), ff(m[2][2])))
 	}
-	if c.Contrast != 0 {
-		k := 0.1 * c.Contrast // an S-curve: shadows down and highlights up
-		out = append(out, fmt.Sprintf("curves=all='0/0 0.25/%s 0.75/%s 1/1'", f(0.25-k), f(0.75+k)))
+	if c.HasWheels() {
+		w := func(l, gm, g, o float64) string {
+			// lift, then gain, then gamma (2^-gamma), then offset. 65535, not
+			// maxval: lutrgb's maxval is 65280 for 16-bit planar formats.
+			return fmt.Sprintf("'clip(pow(clip((val/65535+%s*(1-val/65535))*%s,0,1),%s)+%s,0,1)*65535+0.5'",
+				ff(l), ff(1+g), strconv.FormatFloat(math.Pow(2, -gm), 'f', 6, 64), ff(o))
+		}
+		// Packed rgb48le: there lutrgb clips at 65535 (gbrp16le stops at 65280).
+		out = append(out, "format=rgb48le", "lutrgb=r="+w(c.LiftR, c.GammaR, c.GainR, c.OffsetR)+
+			":g="+w(c.LiftG, c.GammaG, c.GainG, c.OffsetG)+
+			":b="+w(c.LiftB, c.GammaB, c.GainB, c.OffsetB), "format=gbrp16le")
+	}
+	if c.HasCurve() {
+		var pts []string
+		for _, p := range CurvePoints(c) {
+			pts = append(pts, ff(p[0])+"/"+ff(p[1]))
+		}
+		out = append(out, "curves=all='"+strings.Join(pts, " ")+"'")
 	}
 	if c.Vibrance != 0 {
-		out = append(out, "vibrance=intensity="+f(c.Vibrance))
-	}
-	if c.Sharpness != 0 {
-		out = append(out, "format=yuv420p10le", "unsharp=5:5:"+f(1.5*c.Sharpness))
+		out = append(out, "vibrance=intensity="+ff(c.Vibrance))
 	}
 	return out
+}
+
+// ColorMatrix is the 3x3 matrix for exposure (gain in stops), tint and
+// saturation: gain · saturation · tint, applied to a column (r, g, b).
+// Rec.709 luma weights keep the brightness for saturation and tint.
+func ColorMatrix(c *backend.ColorAdjust) [3][3]float64 {
+	g, s := math.Pow(2, c.Exposure), 1+c.Saturation
+	lr, lg, lb := 0.2126*(1-s), 0.7152*(1-s), 0.0722*(1-s)
+	S := [3][3]float64{{lr + s, lg, lb}, {lr, lg + s, lb}, {lr, lg, lb + s}}
+	// tint scales green against red and blue with the luma unchanged.
+	tg := 1 - 0.1*c.Tint
+	trb := (1 - 0.7152*tg) / 0.2848
+	T := [3]float64{trb, tg, trb}
+	var m [3][3]float64
+	for i := range 3 {
+		for j := range 3 {
+			m[i][j] = g * S[i][j] * T[j]
+		}
+	}
+	return m
+}
+
+// CurvePoints are the tone curve's knots. With contrast alone the curve is
+// the same S as before luminance and the others existed (0.5 lies on it).
+func CurvePoints(c *backend.ColorAdjust) [][2]float64 {
+	k := 0.1 * c.Contrast
+	p0 := [2]float64{0, 0}
+	if c.Blacks >= 0 {
+		p0[1] = 0.1 * c.Blacks
+	} else {
+		p0[0] = -0.1 * c.Blacks
+	}
+	p4 := [2]float64{1, 1}
+	if c.Whites >= 0 {
+		p4[0] = 1 - 0.1*c.Whites
+	} else {
+		p4[1] = 1 + 0.1*c.Whites
+	}
+	return [][2]float64{
+		p0,
+		{0.25, 0.25 - k + 0.1*c.Shadows + 0.05*c.Luminance},
+		{0.5, 0.5 + 0.1*c.Luminance},
+		{0.75, 0.75 + k + 0.1*c.Highlights + 0.05*c.Luminance},
+		p4,
+	}
+}
+
+// VignetteAt is the vignette mask at normalized frame position (u, v), both
+// -1 to 1 from the center: 1 in the middle, 1-amount in the corners.
+func VignetteAt(u, v, amount float64) float64 {
+	d := math.Sqrt((u*u + v*v) / 2)
+	t := math.Min(math.Max((d-0.3)/0.7, 0), 1)
+	return 1 - amount*t*t*(3-2*t)
+}
+
+// vignetteSize is the mask's side; ffmpeg stretches it to the frame.
+const vignetteSize = 1024
+
+func writeVignetteMask(path string, amount float64) error {
+	img := image.NewGray16(image.Rect(0, 0, vignetteSize, vignetteSize))
+	for y := range vignetteSize {
+		v := (float64(y)+0.5)/vignetteSize*2 - 1
+		for x := range vignetteSize {
+			u := (float64(x)+0.5)/vignetteSize*2 - 1
+			img.SetGray16(x, y, color.Gray16{Y: uint16(math.Round(VignetteAt(u, v, amount) * 65535))})
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // applyGrade writes one final file per intermediate, reporting stage "lut"
@@ -297,7 +442,7 @@ func (b *LUTBackend) applyGrade(ctx context.Context, cube string, color *backend
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
-	vf, err := gradeFilter(ctx, tmp, cube, color)
+	graph, err := buildGrade(ctx, tmp, cube, color)
 	if err != nil {
 		return nil, err
 	}
@@ -333,9 +478,10 @@ func (b *LUTBackend) applyGrade(ctx context.Context, cube string, color *backend
 		report()
 		// Hardware decoding frees the CPU for the filters; ffmpeg falls back
 		// to software when it is unavailable.
-		args := append([]string{"-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-hwaccel", "videotoolbox", "-i", inter,
-			"-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0",
-			"-vf", vf}, enc.args...)
+		args := append([]string{"-v", "error", "-nostats", "-progress", "pipe:1", "-y", "-hwaccel", "videotoolbox", "-i", inter}, graph.inputArgs()...)
+		args = append(args, "-filter_complex", graph.segment("[0:v:0]", "[vout]"),
+			"-map", "[vout]", "-map", "0:a?", "-map_metadata", "0")
+		args = append(args, enc.args...)
 		args = append(args, "-c:a", "copy", partial)
 		cmd := exec.CommandContext(ctx, b.ffmpeg, args...)
 		stdout, err := cmd.StdoutPipe()
@@ -407,19 +553,15 @@ func (b *LUTBackend) Preview(ctx context.Context, input string, at float64, cube
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	vf, err := gradeFilter(ctx, tmp, cube, color)
+	g, err := buildGrade(ctx, tmp, cube, color)
 	if err != nil {
 		return err
 	}
-	after := "[b]"
-	if vf != "" {
-		after = "[b]" + vf + ","
-	} else {
-		after = "[b]null,"
-	}
-	graph := "[0:v]scale=960:-2,format=yuv420p10le,split[a][b];" + after + "format=yuv420p[g];[a]format=yuv420p[o];[o][g]hstack"
-	cmd := exec.CommandContext(ctx, b.ffmpeg, "-v", "error", "-y", "-ss", strconv.FormatFloat(at, 'f', 2, 64), "-i", input,
-		"-frames:v", "1", "-filter_complex", graph, "-q:v", "3", out)
+	graph := "[0:v]scale=960:-2,format=yuv420p10le,split[a][b];" + g.segment("[b]", "[g0]") +
+		";[g0]format=yuv420p[g];[a]format=yuv420p[o];[o][g]hstack"
+	args := append([]string{"-v", "error", "-y", "-ss", strconv.FormatFloat(at, 'f', 2, 64), "-i", input}, g.inputArgs()...)
+	args = append(args, "-frames:v", "1", "-filter_complex", graph, "-q:v", "3", out)
+	cmd := exec.CommandContext(ctx, b.ffmpeg, args...)
 	if o, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("preview failed: %v: %s", err, tail(string(o), 500))
 	}

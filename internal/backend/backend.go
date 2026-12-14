@@ -5,6 +5,7 @@ package backend
 import (
 	"context"
 	"fmt"
+	"reflect"
 )
 
 // OutParams mirrors the gyroflow `-p` JSON (exact schema verified in
@@ -33,19 +34,66 @@ type StabilizeRequest struct {
 }
 
 // ColorAdjust is a set of color corrections applied after stabilizing, in
-// this order: exposure, warmth, saturation, contrast, vibrance, sharpness.
-// Zero leaves a setting unchanged.
+// this order: denoise (before the LUT), then after the LUT warmth, exposure,
+// tint and saturation, the color wheels (lift, gamma, gain, offset), the tone
+// curve (contrast, luminance, highlights, shadows, whites, blacks), vibrance,
+// vignette and sharpness. Zero leaves a setting unchanged.
 type ColorAdjust struct {
 	Exposure   float64 `json:"exposure,omitempty"   jsonschema:"brightness in stops, -2 to 2 (0.3 = a little brighter)"`
+	Luminance  float64 `json:"luminance,omitempty"  jsonschema:"-1 to 1; brightens or darkens the midtones, keeping black and white"`
 	Contrast   float64 `json:"contrast,omitempty"   jsonschema:"-1 to 1 (0.2 = a little more contrast)"`
+	Highlights float64 `json:"highlights,omitempty" jsonschema:"-1 to 1; negative recovers bright areas such as skies"`
+	Shadows    float64 `json:"shadows,omitempty"    jsonschema:"-1 to 1; positive lifts dark areas"`
+	Whites     float64 `json:"whites,omitempty"     jsonschema:"-1 to 1; positive pushes the white point brighter"`
+	Blacks     float64 `json:"blacks,omitempty"     jsonschema:"-1 to 1; negative deepens the black point, positive lifts (fades) it"`
+	Warmth     float64 `json:"warmth,omitempty"     jsonschema:"-1 (cooler, bluer) to 1 (warmer, more orange)"`
+	Tint       float64 `json:"tint,omitempty"       jsonschema:"-1 (greener) to 1 (more magenta)"`
 	Saturation float64 `json:"saturation,omitempty" jsonschema:"-1 to 1; -1 is black and white (0.2 = a little more color)"`
 	Vibrance   float64 `json:"vibrance,omitempty"   jsonschema:"-1 to 1; boosts muted colors more than strong ones (0.3 = a little)"`
-	Warmth     float64 `json:"warmth,omitempty"     jsonschema:"-1 (cooler, bluer) to 1 (warmer, more orange)"`
-	Sharpness  float64 `json:"sharpness,omitempty"  jsonschema:"0 to 1 (0.3 = a little sharper)"`
+
+	// Color wheels, per channel, each -1 to 1. Lift moves the shadows, gamma
+	// the midtones, gain the highlights and offset everything equally.
+	LiftR   float64 `json:"lift_r,omitempty"   jsonschema:"lift (shadows) red, -1 to 1"`
+	LiftG   float64 `json:"lift_g,omitempty"   jsonschema:"lift (shadows) green, -1 to 1"`
+	LiftB   float64 `json:"lift_b,omitempty"   jsonschema:"lift (shadows) blue, -1 to 1"`
+	GammaR  float64 `json:"gamma_r,omitempty"  jsonschema:"gamma (midtones) red, -1 to 1"`
+	GammaG  float64 `json:"gamma_g,omitempty"  jsonschema:"gamma (midtones) green, -1 to 1"`
+	GammaB  float64 `json:"gamma_b,omitempty"  jsonschema:"gamma (midtones) blue, -1 to 1"`
+	GainR   float64 `json:"gain_r,omitempty"   jsonschema:"gain (highlights) red, -1 to 1"`
+	GainG   float64 `json:"gain_g,omitempty"   jsonschema:"gain (highlights) green, -1 to 1"`
+	GainB   float64 `json:"gain_b,omitempty"   jsonschema:"gain (highlights) blue, -1 to 1"`
+	OffsetR float64 `json:"offset_r,omitempty" jsonschema:"offset red, -1 to 1"`
+	OffsetG float64 `json:"offset_g,omitempty" jsonschema:"offset green, -1 to 1"`
+	OffsetB float64 `json:"offset_b,omitempty" jsonschema:"offset blue, -1 to 1"`
+
+	Sharpness float64 `json:"sharpness,omitempty" jsonschema:"0 to 1 (0.3 = a little sharper)"`
+	Vignette  float64 `json:"vignette,omitempty"  jsonschema:"0 to 1; darkens the corners"`
+	Denoise   float64 `json:"denoise,omitempty"   jsonschema:"0 to 1; reduces noise in low light (slower render)"`
 }
 
 // IsZero reports whether c changes nothing.
 func (c *ColorAdjust) IsZero() bool { return c == nil || *c == ColorAdjust{} }
+
+// Override sets every non-zero field of o on c.
+func (c *ColorAdjust) Override(o ColorAdjust) {
+	dst, src := reflect.ValueOf(c).Elem(), reflect.ValueOf(o)
+	for i := range src.NumField() {
+		if v := src.Field(i).Float(); v != 0 {
+			dst.Field(i).SetFloat(v)
+		}
+	}
+}
+
+// HasWheels reports whether any color wheel value is set.
+func (c *ColorAdjust) HasWheels() bool {
+	return c.LiftR != 0 || c.LiftG != 0 || c.LiftB != 0 || c.GammaR != 0 || c.GammaG != 0 || c.GammaB != 0 ||
+		c.GainR != 0 || c.GainG != 0 || c.GainB != 0 || c.OffsetR != 0 || c.OffsetG != 0 || c.OffsetB != 0
+}
+
+// HasCurve reports whether the tone curve changes anything.
+func (c *ColorAdjust) HasCurve() bool {
+	return c.Contrast != 0 || c.Luminance != 0 || c.Highlights != 0 || c.Shadows != 0 || c.Whites != 0 || c.Blacks != 0
+}
 
 // Validate checks every setting is inside its range.
 func (c *ColorAdjust) Validate() error {
@@ -56,8 +104,15 @@ func (c *ColorAdjust) Validate() error {
 		name      string
 		v, lo, hi float64
 	}{
-		{"exposure", c.Exposure, -2, 2}, {"contrast", c.Contrast, -1, 1}, {"saturation", c.Saturation, -1, 1},
-		{"vibrance", c.Vibrance, -1, 1}, {"warmth", c.Warmth, -1, 1}, {"sharpness", c.Sharpness, 0, 1},
+		{"exposure", c.Exposure, -2, 2}, {"luminance", c.Luminance, -1, 1}, {"contrast", c.Contrast, -1, 1},
+		{"highlights", c.Highlights, -1, 1}, {"shadows", c.Shadows, -1, 1}, {"whites", c.Whites, -1, 1},
+		{"blacks", c.Blacks, -1, 1}, {"warmth", c.Warmth, -1, 1}, {"tint", c.Tint, -1, 1},
+		{"saturation", c.Saturation, -1, 1}, {"vibrance", c.Vibrance, -1, 1},
+		{"lift_r", c.LiftR, -1, 1}, {"lift_g", c.LiftG, -1, 1}, {"lift_b", c.LiftB, -1, 1},
+		{"gamma_r", c.GammaR, -1, 1}, {"gamma_g", c.GammaG, -1, 1}, {"gamma_b", c.GammaB, -1, 1},
+		{"gain_r", c.GainR, -1, 1}, {"gain_g", c.GainG, -1, 1}, {"gain_b", c.GainB, -1, 1},
+		{"offset_r", c.OffsetR, -1, 1}, {"offset_g", c.OffsetG, -1, 1}, {"offset_b", c.OffsetB, -1, 1},
+		{"sharpness", c.Sharpness, 0, 1}, {"vignette", c.Vignette, 0, 1}, {"denoise", c.Denoise, 0, 1},
 	} {
 		if f.v < f.lo || f.v > f.hi {
 			return fmt.Errorf("color.%s %v out of range [%v, %v]", f.name, f.v, f.lo, f.hi)

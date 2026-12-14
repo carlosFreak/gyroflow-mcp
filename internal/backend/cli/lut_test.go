@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -131,7 +132,13 @@ func TestColorFiltersStayHighBitDepth(t *testing.T) {
 		t.Fatalf("nil adjust = %v", f)
 	}
 	all := strings.Join(colorFilters(&backend.ColorAdjust{Exposure: 0.3, Contrast: 0.2, Saturation: 0.2, Vibrance: 0.3, Warmth: 0.5, Sharpness: 0.3}), ",")
-	for _, want := range []string{"format=gbrp16le", "temperature=5250.0000:pl=1", "colorchannelmixer=rr=1.4250", "curves=", "vibrance=", "unsharp=5:5:0.4500"} {
+	g, err := buildGrade(context.Background(), t.TempDir(), "", &backend.ColorAdjust{Sharpness: 0.3, Denoise: 0.5, Vignette: 0.4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all += "," + g.segment("[in]", "[out]")
+	for _, want := range []string{"format=gbrp16le", "temperature=5250.0000:pl=1", "colorchannelmixer=rr=1.4250", "curves=", "vibrance=",
+		"unsharp=5:5:0.4500", "atadenoise=0a=0.0200", "blend=all_mode=multiply"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in %s", want, all)
 		}
@@ -161,11 +168,52 @@ func TestColorOnlyRenderAndPreview(t *testing.T) {
 		t.Fatal("out-of-range exposure accepted")
 	}
 
+	// every new adjustment at once, through real ffmpeg
+	every := &backend.ColorAdjust{Luminance: 0.2, Highlights: -0.5, Shadows: 0.4, Whites: 0.3, Blacks: -0.3, Tint: 0.4,
+		LiftR: 0.1, GammaG: -0.2, GainB: 0.2, OffsetR: -0.05, Vignette: 0.6, Denoise: 0.5, Sharpness: 0.2}
+	res2, err := b.Stabilize(context.Background(), backend.StabilizeRequest{Inputs: []string{clip}, Color: every, Overwrite: true,
+		Config: &backend.GyroflowConfig{Output: &backend.OutputConfig{Codec: &codec}}}, nil)
+	if err != nil {
+		t.Fatalf("all adjustments: %v", err)
+	}
+	if err := b.Preview(context.Background(), res2.OutputPaths[0], 0.5, "", every, filepath.Join(dir, "every.jpg")); err != nil {
+		t.Fatalf("preview with all adjustments: %v", err)
+	}
+
 	jpg := filepath.Join(dir, "preview.jpg")
 	if err := b.Preview(context.Background(), res.OutputPaths[0], 0.5, "", &backend.ColorAdjust{Saturation: -1}, jpg); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(jpg); err != nil || info.Size() == 0 {
 		t.Fatalf("preview not written: %v", err)
+	}
+}
+
+func TestCurveAndMatrixKeepOldResults(t *testing.T) {
+	// contrast alone: the old 4-knot S curve passes through 0.5/0.5
+	p := CurvePoints(&backend.ColorAdjust{Contrast: 1})
+	if p[1][1] != 0.15 || p[2][1] != 0.5 || p[3][1] != 0.85 || p[0] != [2]float64{0, 0} || p[4] != [2]float64{1, 1} {
+		t.Fatalf("contrast curve changed: %v", p)
+	}
+	m := ColorMatrix(&backend.ColorAdjust{})
+	for i := range 3 {
+		for j := range 3 {
+			want := 0.0
+			if i == j {
+				want = 1
+			}
+			if math.Abs(m[i][j]-want) > 1e-9 {
+				t.Fatalf("identity matrix off: %v", m)
+			}
+		}
+	}
+	// tint keeps the luma of white
+	m = ColorMatrix(&backend.ColorAdjust{Tint: 1})
+	y := 0.2126*(m[0][0]+m[0][1]+m[0][2]) + 0.7152*(m[1][0]+m[1][1]+m[1][2]) + 0.0722*(m[2][0]+m[2][1]+m[2][2])
+	if math.Abs(y-1) > 1e-9 {
+		t.Fatalf("tint changes brightness: %v", y)
+	}
+	if VignetteAt(0, 0, 1) != 1 || math.Abs(VignetteAt(1, 1, 0.5)-0.5) > 1e-9 {
+		t.Fatal("vignette center/corner wrong")
 	}
 }
