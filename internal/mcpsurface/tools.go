@@ -525,7 +525,8 @@ func RegisterTools(s *mcp.Server, e *jobengine.Engine, doc DoctorFunc, idx *lens
 		Description: "Find the Gyroflow lens profile for a camera. Pass width/height/fps " +
 			"(from probe_metadata) to get a single ranked `best` match plus ranked " +
 			"`alternatives`. `gyroflow_auto_loads` reports whether the camera's profile " +
-			"is loaded automatically from embedded metadata (no preset needed).",
+			"is loaded automatically from embedded metadata. To use a profile, pass its " +
+			"path as render_start config.lens.profile_path.",
 		Annotations: readOnlyAnn("Find lens profile"),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, a findLensArgs) (*mcp.CallToolResult, findLensOut, error) {
 		if idx == nil {

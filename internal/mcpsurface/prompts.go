@@ -87,13 +87,13 @@ NOT needed for this flow.
      fps    = summary.fps
    It returns {best, alternatives, hits, gyroflow_auto_loads, advice}.
 
-4. Decide preset_path from step 3 - DECISION ONLY: do NOT call render_start
+4. Decide the lens from step 3 - DECISION ONLY: do NOT call render_start
    yet, and do NOT guess a profile. Choose exactly one:
-   a. gyroflow_auto_loads = true → preset_path = none (omit it). Gyroflow
-      auto-loads this camera's lens profile from the video's embedded
-      metadata; relay find_lens_profile.advice so the user knows an explicit
-      preset is only needed to override it.
-   b. else best is not null → preset_path = best.path.
+   a. gyroflow_auto_loads = true → no lens setting. Gyroflow auto-loads this
+      camera's lens profile from the video's embedded metadata; relay
+      find_lens_profile.advice so the user knows how to override it.
+   b. else best is not null → config.lens.profile_path = best.path (never
+      preset_path: a bare lens profile passed as a preset is ignored).
    c. else (best is null AND gyroflow_auto_loads = false) → surface
       find_lens_profile.advice verbatim and STOP / ask the user how to
       proceed. Do NOT invent or guess a lens profile.
@@ -229,7 +229,7 @@ A. NO GYRO DATA / "nothing was stabilized":
 
 B. WRONG / DISTORTED LENS (warping, over/under-correction):
    - The lens profile likely does not match. Run find_lens_profile with query from summary.camera (make+model) plus width=summary.width, height=summary.height, fps=summary.fps so the ranked best matches the real shooting mode.
-   - Present best and the top alternatives (display + path) and confirm the exact shooting mode (e.g. Linear vs Wide vs SuperView, the resolution/FPS). Re-render with the corrected preset_path. If gyroflow_auto_loads=true, the embedded profile is used automatically - only override it deliberately.
+   - Present best and the top alternatives (display + path) and confirm the exact shooting mode (e.g. Linear vs Wide vs SuperView, the resolution/FPS). Re-render with config.lens.profile_path set to the chosen profile's path. If gyroflow_auto_loads=true, the embedded profile is used automatically - only override it deliberately.
    - If no calibrated profile exists for that mode, say so; accuracy will be limited until one is calibrated.
 
 C. SYNC FAILURE (footage drifts/swims, gyro present but mistimed):

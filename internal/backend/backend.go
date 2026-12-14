@@ -267,6 +267,10 @@ type SpeedConfig struct {
 // LensConfig → lens / digital lens fields.
 type LensConfig struct {
 	DigitalLens string `json:"digital_lens,omitempty"` // "" | gopro_superview | gopro_hyperview
+	// ProfilePath is a lens profile .json (a find_lens_profile path) that replaces
+	// the one Gyroflow would pick. It goes into the preset's calibration_data:
+	// Gyroflow ignores a bare profile passed as --preset.
+	ProfilePath string `json:"profile_path,omitempty"`
 }
 
 // RotationConfig → video rotation.

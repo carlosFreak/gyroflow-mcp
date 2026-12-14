@@ -333,3 +333,99 @@ func TestPrepareStabilizePresetPathErrors(t *testing.T) {
 		t.Fatalf("want invalid-JSON error, got %v", err)
 	}
 }
+
+func TestPrepareStabilizeH264GetsNV12(t *testing.T) {
+	out, err := prepareStabilize(backend.StabilizeRequest{
+		Inputs: []string{"c.mp4"},
+		Config: &backend.GyroflowConfig{Output: &backend.OutputConfig{Codec: sp("H.264/AVC")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.OutParams["pixel_format"] != "NV12" {
+		t.Fatalf("H.264 without pixel_format must default to NV12 (10-bit sources fail otherwise): %v", out.OutParams)
+	}
+	out, err = prepareStabilize(backend.StabilizeRequest{
+		Inputs: []string{"c.mp4"},
+		Config: &backend.GyroflowConfig{Output: &backend.OutputConfig{Codec: sp("H.264/AVC"), PixelFormat: sp("YUV420P")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.OutParams["pixel_format"] != "YUV420P" {
+		t.Fatalf("an explicit pixel_format must be kept: %v", out.OutParams)
+	}
+	out, _ = prepareStabilize(backend.StabilizeRequest{
+		Inputs: []string{"c.mp4"},
+		Config: &backend.GyroflowConfig{Output: &backend.OutputConfig{Codec: sp("H.265/HEVC")}},
+	})
+	if _, ok := out.OutParams["pixel_format"]; ok {
+		t.Fatalf("HEVC keeps the source pixel format: %v", out.OutParams)
+	}
+}
+
+func TestPrepareStabilizeWritesOutputIntoPreset(t *testing.T) {
+	// Gyroflow ignores bitrate in -p and lets a preset's output beat -p, so the
+	// typed output must also be in the preset, overriding a base's output.
+	dir := t.TempDir()
+	pf := filepath.Join(dir, "1-1.gyroflow")
+	base := `{"version":3,"output":{"output_width":2880,"output_height":2880,"codec":"H.265/HEVC","bitrate":124,"audio":true}}`
+	if err := os.WriteFile(pf, []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, h := 1080, 1920
+	out, err := prepareStabilize(backend.StabilizeRequest{
+		Inputs:     []string{"c.mp4"},
+		PresetPath: pf,
+		Config: &backend.GyroflowConfig{Output: &backend.OutputConfig{
+			Codec: sp("H.264/AVC"), Bitrate: f(20), OutputWidth: &w, OutputHeight: &h,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(out.PresetJSON), &m); err != nil {
+		t.Fatal(err)
+	}
+	o := m["output"].(map[string]any)
+	if o["bitrate"] != float64(20) || o["output_width"] != float64(1080) || o["output_height"] != float64(1920) || o["codec"] != "H.264/AVC" {
+		t.Fatalf("typed output must override the base preset's output: %v", o)
+	}
+	if o["audio"] != true {
+		t.Fatalf("base output keys the config does not set must survive: %v", o)
+	}
+	if out.OutParams["bitrate"] != float64(20) {
+		t.Fatalf("-p must still carry the output: %v", out.OutParams)
+	}
+}
+
+func TestPrepareStabilizeLensProfilePath(t *testing.T) {
+	dir := t.TempDir()
+	lp := filepath.Join(dir, "lens.json")
+	if err := os.WriteFile(lp, []byte(`{"name":"DJI O4 wide","fisheye_params":{"distortion_coeffs":[0.1,0.2]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := prepareStabilize(backend.StabilizeRequest{
+		Inputs: []string{"c.mp4"},
+		Config: &backend.GyroflowConfig{Lens: &backend.LensConfig{ProfilePath: lp, DigitalLens: "gopro_superview"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(out.PresetJSON), &m); err != nil {
+		t.Fatal(err)
+	}
+	cal, _ := m["calibration_data"].(map[string]any)
+	if cal["name"] != "DJI O4 wide" || cal["digital_lens"] != "gopro_superview" {
+		t.Fatalf("profile must land in calibration_data with digital_lens kept: %v", cal)
+	}
+
+	if _, err := prepareStabilize(backend.StabilizeRequest{
+		Inputs: []string{"c.mp4"},
+		Config: &backend.GyroflowConfig{Lens: &backend.LensConfig{ProfilePath: filepath.Join(dir, "missing.json")}},
+	}); err == nil || !strings.Contains(err.Error(), "lens.profile_path") {
+		t.Fatalf("missing profile must fail clearly, got %v", err)
+	}
+}

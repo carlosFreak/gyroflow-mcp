@@ -351,14 +351,20 @@ func prepareStabilize(req backend.StabilizeRequest) (backend.StabilizeRequest, e
 	if err := json.Unmarshal(b, &merged); err != nil {
 		return req, fmt.Errorf("internal: preset is not valid JSON (bug): %w", err)
 	}
-	if req, err = inlinePreset(req, merged); err != nil {
-		return req, err
+	if l := req.Config.Lens; l != nil && l.ProfilePath != "" {
+		if err := applyLensProfile(merged, l); err != nil {
+			return req, err
+		}
 	}
 	if o := req.Config.Output; o != nil {
 		if req.OutParams == nil {
 			req.OutParams = backend.OutParams{}
 		}
 		routeOutput(o, req.OutParams)
+		mirrorOutput(merged, req.OutParams)
+	}
+	if req, err = inlinePreset(req, merged); err != nil {
+		return req, err
 	}
 	if s := req.Config.Sync; s != nil {
 		if req.SyncParams == nil {
@@ -386,9 +392,66 @@ func inlinePreset(req backend.StabilizeRequest, preset map[string]any) (backend.
 	return req, nil
 }
 
+// presetOutputKeys are the -p output parameters that also go into the preset's
+// "output" object. Gyroflow reads the preset's output over -p (a base preset's
+// output_width beats -p output_width) and ignores bitrate in -p altogether, so
+// the typed config is written in both places; the preset copy wins over a base.
+var presetOutputKeys = []string{
+	"codec", "codec_options", "bitrate", "use_gpu", "audio", "output_width", "output_height",
+	"audio_codec", "interpolation", "keyframe_distance", "pad_with_black", "preserve_other_tracks",
+	"export_trims_separately", "encoder_options",
+}
+
+// mirrorOutput copies the routed output parameters into preset["output"].
+func mirrorOutput(preset map[string]any, m backend.OutParams) {
+	out, _ := preset["output"].(map[string]any)
+	if out == nil {
+		out = map[string]any{}
+	}
+	n := 0
+	for _, k := range presetOutputKeys {
+		if v, ok := m[k]; ok {
+			out[k] = v
+			n++
+		}
+	}
+	if n > 0 {
+		preset["output"] = out
+	}
+}
+
+// applyLensProfile puts the profile file into preset["calibration_data"],
+// keeping a digital_lens choice from the same config.
+func applyLensProfile(preset map[string]any, l *backend.LensConfig) error {
+	raw, err := os.ReadFile(l.ProfilePath)
+	if err != nil {
+		return fmt.Errorf("reading lens.profile_path %s: %w", l.ProfilePath, err)
+	}
+	var profile map[string]any
+	if err := json.Unmarshal(raw, &profile); err != nil {
+		return fmt.Errorf("lens.profile_path %s is not a lens profile JSON: %w", l.ProfilePath, err)
+	}
+	if l.DigitalLens != "" {
+		profile["digital_lens"] = l.DigitalLens
+	}
+	preset["calibration_data"] = profile
+	return nil
+}
+
+// isH264 reports whether a codec name is H.264 ("H.264/AVC", "h264", …).
+func isH264(codec string) bool {
+	c := strings.ToLower(codec)
+	return strings.Contains(c, "264") || strings.Contains(c, "avc")
+}
+
 func routeOutput(o *backend.OutputConfig, m backend.OutParams) {
 	if o.Codec != nil {
 		m["codec"] = *o.Codec
+		// Apple's H.264 encoder is 8-bit only: 10-bit sources (D-Log M, HLG…)
+		// fail with "Pixel format YUV420P10LE is not supported" unless asked for NV12.
+		if isH264(*o.Codec) && o.PixelFormat == nil {
+			m["pixel_format"] = "NV12"
+		}
 	}
 	if o.CodecOptions != nil {
 		m["codec_options"] = *o.CodecOptions

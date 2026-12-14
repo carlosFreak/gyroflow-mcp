@@ -170,6 +170,14 @@ The crop is centered, so 9:16 loses the most from the sides.
 Without a preset, asking for a ratio (*"in 1:1"*) works out the same sizes from
 each clip's resolution.
 
+Output settings you ask for (size, codec, bitrate) override the preset's own, so
+one preset can serve several formats. H.264 is encoded 8-bit (NV12), because
+Apple's encoder cannot take the 10-bit video of D-Log M or HLG clips.
+
+To use a different lens profile than the one Gyroflow detects, give the agent a
+`find_lens_profile` result: it passes the path as `config.lens.profile_path`. A
+lens profile file passed as a preset has no effect.
+
 Any output folder or filename stored in a preset is ignored. A preset can also
 contain `frame_readout_time`, which suits the recording mode it was exported
 from; export a separate preset for other modes.

@@ -132,6 +132,8 @@ Video playback speed remapping.
 Digital lens profile selection.
 
   lens.digital_lens   string   "" | "gopro_superview" | "gopro_hyperview"
+  lens.profile_path   string   lens profile .json (a find_lens_profile path) to use instead of
+                               the detected one; written into the preset's calibration_data
 
     ""                  no digital-lens correction (default)
     "gopro_superview"   un-distort GoPro SuperView digital lens
@@ -224,10 +226,12 @@ All non-nil fields are routed by routeOutput into the -p (output params) map.
 
   output.codec                   string   e.g. "H.264/AVC"     output video codec
   output.codec_options           string   -                    codec option string
-  output.bitrate                 float    Mbps                 target bitrate in megabits/second
+  output.bitrate                 float    Mbps                 target bitrate in megabits/second (written into the preset:
+                                                               Gyroflow ignores it in -p)
   output.use_gpu                 bool     -                    GPU-accelerated encode
   output.audio                   bool     -                    include audio in output
-  output.pixel_format            string   e.g. "yuv420p"       output pixel format
+  output.pixel_format            string   e.g. "yuv420p"       output pixel format; H.264 defaults to "NV12" (8-bit,
+                                                               so 10-bit sources encode)
   output.output_width            int      px                   output frame width
   output.output_height           int      px                   output frame height
   output.aspect_ratio            string   e.g. "16:9", "1:1"   output aspect ratio; render_start sets output_width/height

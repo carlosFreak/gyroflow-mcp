@@ -307,7 +307,9 @@ func GyroflowAutoLoads(query string) bool { return cameraBrandAutoLoads(query) }
 
 // AutoLoadAdvice is the guidance surfaced when GyroflowAutoLoads is true.
 const AutoLoadAdvice = "gyroflow loads this camera's lens profile automatically " +
-	"from the video's embedded metadata; an explicit preset is only needed to override it."
+	"from the video's embedded metadata. To force a different one, pass render_start " +
+	"config.lens.profile_path set to that profile's path (not preset_path: Gyroflow " +
+	"ignores a bare lens profile passed as a preset)."
 
 // All returns every hit in the index (the order LoadFromDir walked them).
 func (idx *Index) All() []Hit {
